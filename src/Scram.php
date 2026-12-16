@@ -17,10 +17,13 @@ final class Scram
     /** @var string */
     public $fullClientFirst;
     /** @var string */
+    private $nonce;
+    /** @var string */
     private $expectedSignature = '';
 
-    private function __construct(string $bare, string $full)
+    private function __construct(string $nonce, string $bare, string $full)
     {
+        $this->nonce = $nonce;
         $this->clientFirstBare = $bare;
         $this->fullClientFirst = $full;
     }
@@ -28,8 +31,10 @@ final class Scram
     public static function start(string $user): self
     {
         $nonce = base64_encode(random_bytes(18));
-        $bare = "n={$user},r={$nonce}";
-        return new self($bare, self::GS2_HEADER . $bare);
+        // "," and "=" have a meaning of their own in a SCRAM message.
+        $name = strtr($user, ['=' => '=3D', ',' => '=2C']);
+        $bare = "n={$name},r={$nonce}";
+        return new self($nonce, $bare, self::GS2_HEADER . $bare);
     }
 
     /** Build the client-final message from the server-first message. */
@@ -55,6 +60,11 @@ final class Scram
         }
         if ($combinedNonce === null || $salt === false || $salt === null || $iterations <= 0) {
             throw new NusaException('nusadb: malformed server-first message', '08P01');
+        }
+
+        // The server must extend our nonce: one that does not is answering some other exchange.
+        if (strlen($combinedNonce) <= strlen($this->nonce) || strpos($combinedNonce, $this->nonce) !== 0) {
+            throw new NusaException('nusadb: the server did not extend the client nonce', '28000');
         }
 
         $salted = hash_pbkdf2('sha256', $password, $salt, $iterations, 32, true);
