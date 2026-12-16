@@ -11,8 +11,10 @@
   "keywords": ["nusadb", "database", "sql", "driver", "pdo"],
   "require": {
     "php": ">=7.2",
-    "ext-hash": "*",
-    "ext-sockets": "*"
+    "ext-hash": "*"
+  },
+  "suggest": {
+    "ext-openssl": "For TLS connections"
   },
   "autoload": {
     "psr-4": {

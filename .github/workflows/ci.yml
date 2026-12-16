@@ -17,19 +17,18 @@ jobs:
       fail-fast: false
       matrix:
         # composer.json requires php >=7.2 -- verify the sources actually parse on all of it.
-        php: ['7.2', '7.4', '8.0', '8.1', '8.2', '8.3']
+        php: ['7.2', '7.4', '8.0', '8.1', '8.2', '8.3', '8.4', '8.5']
     steps:
       - uses: actions/checkout@v4
 
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
-          extensions: hash, sockets
+          extensions: hash
           coverage: none
 
-      # The test suite (test/test.php) boots a real `nusadb-server` binary, which is not
-      # present in this repository, so it cannot run here. What is verifiable standalone:
-      # every source file parses, and the autoloader maps every class.
+      # Every source file parses, and the autoloader maps every class. The test suite runs in the
+      # `test` job below.
       - name: Syntax check
         run: find src autoload.php test -name '*.php' -print0 | xargs -0 -n1 -P4 php -l
 
@@ -44,6 +43,9 @@ jobs:
               "NusaDB\\Scram",
               "NusaDB\\Notification",
               "NusaDB\\NusaException",
+              "NusaDB\\Binary",
+              "NusaDB\\Params",
+              "NusaDB\\Transport",
             ];
             foreach ($classes as $c) {
               if (!class_exists($c)) {
@@ -54,6 +56,37 @@ jobs:
             }
           '
 
+  # The test suite against the server from the published image. 7.2 is the oldest supported
+  # version, and 7.4 the oldest with TLS.
+  test:
+    name: test (php ${{ matrix.php }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['7.2', '7.4', '8.5']
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: hash, openssl, pcntl
+          coverage: none
+
+      - name: Take the server out of its image
+        run: |
+          docker pull -q nusadb/nusadb:latest
+          id=$(docker create nusadb/nusadb:latest)
+          docker cp "$id:/usr/local/bin/nusadb-server" "$RUNNER_TEMP/nusadb-server"
+          docker rm "$id"
+          "$RUNNER_TEMP/nusadb-server" --version
+
+      - name: Test
+        env:
+          NUSADB_SERVER_BIN: ${{ runner.temp }}/nusadb-server
+        run: php -d error_reporting=-1 -d display_errors=1 test/test.php
+
   composer:
     runs-on: ubuntu-latest
     steps:
@@ -62,7 +95,7 @@ jobs:
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.3'
-          extensions: hash, sockets
+          extensions: hash
           coverage: none
 
       # --strict turns Packagist's own metadata warnings into failures, so a manifest that

@@ -36,7 +36,7 @@ jobs:
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
-          extensions: hash, sockets
+          extensions: hash
           coverage: none
 
       - name: Reject a `version` field in composer.json
@@ -59,7 +59,7 @@ jobs:
         run: |
           php -r '
             require __DIR__ . "/autoload.php";
-            foreach (["NusaDB\\Connection","NusaDB\\Statement","NusaDB\\Protocol","NusaDB\\Scram","NusaDB\\Notification","NusaDB\\NusaException"] as $c) {
+            foreach (["NusaDB\\Connection","NusaDB\\Statement","NusaDB\\Protocol","NusaDB\\Scram","NusaDB\\Notification","NusaDB\\NusaException","NusaDB\\Binary","NusaDB\\Params","NusaDB\\Transport"] as $c) {
               if (!class_exists($c)) { fwrite(STDERR, "::error::autoload failed for $c\n"); exit(1); }
               echo "ok: $c\n";
             }

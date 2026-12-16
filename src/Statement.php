@@ -15,12 +15,16 @@ final class Statement
     private $conn;
     /** @var string */
     private $sql;
-    /** @var bool */
-    private $prepared;
-    /** @var string|null */
+    /** @var string|null the server-side statement, once there is one */
     private $wireName = null;
-    /** @var array<int,?string> */
+    /** @var int[] the type tags the server gave the parameters */
+    private $paramTypes = [];
+    /** @var int[]|null the type tags the server-side statement was last parsed with; null when unknown */
+    private $declared = null;
+    /** @var array<int,mixed> */
     private $bound = [];
+    /** @var array<int,array> the result sets after the current one */
+    private $pending = [];
     /** @var string[] */
     private $columns = [];
     /** @var array<?string> per-column type name (protocol 1.1), parallel to $columns */
@@ -36,16 +40,33 @@ final class Statement
     {
         $this->conn = $conn;
         $this->sql = $sql;
-        $this->prepared = $prepared;
         if ($prepared) {
-            $this->wireName = $conn->prepareWire($sql);
+            $this->prepare();
         }
+    }
+
+    public function __destruct()
+    {
+        if ($this->wireName !== null) {
+            $this->conn->releaseStatement($this->wireName);
+        }
+    }
+
+    public function __clone()
+    {
+        $this->wireName = null; // the server-side statement belongs to the original
+    }
+
+    private function prepare(): void
+    {
+        [$this->wireName, $this->paramTypes] = $this->conn->prepareStatement($this->sql);
+        $this->declared = null;
     }
 
     /** Bind a value to placeholder $position (1-based). */
     public function bindValue(int $position, $value): void
     {
-        $this->bound[$position] = self::encode($value);
+        $this->bound[$position] = $value;
     }
 
     /**
@@ -55,37 +76,66 @@ final class Statement
     public function execute(?array $params = null): bool
     {
         if ($params !== null) {
-            $this->bound = [];
-            $i = 1;
-            foreach ($params as $value) {
-                $this->bound[$i++] = self::encode($value);
-            }
+            $this->bound = $params === [] ? [] : array_combine(range(1, count($params)), $params);
         }
+        $result = $this->wireName === null && $this->bound === []
+            ? $this->conn->runSimple($this->sql)
+            : $this->runPrepared();
 
-        $ordered = [];
-        if (!empty($this->bound)) {
-            $max = max(array_keys($this->bound));
-            for ($i = 1; $i <= $max; $i++) {
-                $ordered[] = $this->bound[$i] ?? null;
-            }
+        $this->pending = $result['sets'];
+        if (!$this->nextRowset()) {
+            $this->load(['columns' => [], 'column_types' => [], 'rows' => []]);
+            $this->rowCount = self::affected($result['tag']);
         }
-
-        if ($this->prepared) {
-            $result = $this->conn->runPrepared($this->wireName, $ordered);
-        } elseif (!empty($ordered)) {
-            $result = $this->conn->runExtended($this->sql, $ordered);
-        } else {
-            $result = $this->conn->runSimple($this->sql);
-        }
-
-        $this->columns = $result['columns'];
-        $this->columnTypes = $result['column_types'] ?? array_fill(0, count($result['columns']), null);
-        $this->rows = self::decodeColumns($result['rows'], $this->columnTypes);
-        $this->cursor = 0;
-        $this->rowCount = empty($this->columns) ? self::affected($result['tag']) : count($this->rows);
         return true;
     }
 
+    private function runPrepared(): array
+    {
+        if ($this->wireName === null) {
+            $this->prepare();
+        }
+        $values = [];
+        $types = [];
+        $count = $this->bound === [] ? 0 : max(array_keys($this->bound));
+        for ($i = 0; $i < $count; $i++) {
+            $value = $this->bound[$i + 1] ?? null;
+            [$values[$i], $types[$i]] = Params::encode($value, $this->paramTypes[$i] ?? Protocol::TAG_UNKNOWN);
+            if ($value === null) {
+                $types[$i] = $this->declared[$i] ?? Protocol::TAG_UNKNOWN; // NULL fits any type
+            }
+        }
+        // A parameter's type is declared when a statement is parsed, so values of other types than
+        // last time need it parsed again.
+        $parseAgain = $this->declared !== $types;
+        $this->declared = null;
+        $result = $this->conn->runStatement($this->wireName, $values, $parseAgain ? $this->sql : null, $types);
+        $this->declared = $types;
+        return $result;
+    }
+
+    /**
+     * Move to the result of the next statement that returns rows, when the query held several
+     * separated by `;`. Returns false when there is none.
+     */
+    public function nextRowset(): bool
+    {
+        $next = array_shift($this->pending);
+        if ($next === null) {
+            return false;
+        }
+        $this->load($next);
+        $this->rowCount = count($this->rows);
+        return true;
+    }
+
+    private function load(array $set): void
+    {
+        $this->columns = $set['columns'];
+        $this->columnTypes = $set['column_types'];
+        $this->rows = self::decodeColumns($set['rows'], $this->columnTypes);
+        $this->cursor = 0;
+    }
     /** @return array<string|int,?string>|false */
     public function fetch(int $mode = self::FETCH_ASSOC)
     {
@@ -173,22 +223,11 @@ final class Statement
         return ctype_digit($last) ? (int) $last : 0;
     }
 
-    private static function encode($value): ?string
-    {
-        if ($value === null) {
-            return null;
-        }
-        if (is_bool($value)) {
-            return $value ? 'true' : 'false';
-        }
-        return (string) $value;
-    }
-
     /**
      * Decode each cell to the natural PHP type for its protocol 1.1 type tag: BOOL -> bool, INT ->
      * int, FLOAT -> float, JSON -> the decoded value, ARRAY -> array, BYTES -> raw byte string.
      * NUMERIC, DATE, TIMESTAMP, TIME, UUID, INTERVAL, and TEXT stay strings (PDO convention — PHP has
-     * no lossless native type for them). To write BYTEA, pass the `\x<hex>` text the server coerces.
+     * no lossless native type for them). To write BYTEA, pass a {@see Binary}.
      *
      * @param array<int,array<?string>> $rows
      * @param array<?string> $types
@@ -226,10 +265,11 @@ final class Statement
                 $n = filter_var($cell, FILTER_VALIDATE_INT);
                 return $n === false ? $cell : $n;
             case 'FLOAT':
-                $f = filter_var($cell, FILTER_VALIDATE_FLOAT);
+                $special = ['Infinity' => INF, '-Infinity' => -INF, 'NaN' => NAN];
+                $f = $special[$cell] ?? filter_var($cell, FILTER_VALIDATE_FLOAT);
                 return $f === false ? $cell : $f;
             case 'JSON':
-                $decoded = json_decode($cell, true);
+                $decoded = json_decode($cell, true, 512, JSON_BIGINT_AS_STRING);
                 return json_last_error() === JSON_ERROR_NONE ? $decoded : $cell;
             case 'ARRAY':
                 try {

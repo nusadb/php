@@ -3,15 +3,22 @@
 declare(strict_types=1);
 
 // Integration tests for the NusaDB PHP driver against a real server.
-// Run: php drivers/php/test/test.php   (after `cargo build -p nusadb-server`).
+// Run: NUSADB_SERVER_BIN=/path/to/nusadb-server php test/test.php
+// Without that variable the server is looked for in a cargo target directory, and when there is
+// none the tests are skipped.
 
 require __DIR__ . '/../autoload.php';
 
+use NusaDB\Binary;
 use NusaDB\Connection;
 use NusaDB\NusaException;
+use NusaDB\Reader;
+use NusaDB\Scram;
 use NusaDB\Statement;
 
 const REPO_ROOT_LEVELS = 3;
+// Runs far longer than any test waits.
+const SLOW_QUERY = 'SELECT count(*) FROM generate_series(1, 1000000000) g';
 
 function repo_root(): string
 {
@@ -20,6 +27,13 @@ function repo_root(): string
 
 function server_binary(): ?string
 {
+    $named = getenv('NUSADB_SERVER_BIN');
+    if ($named !== false && $named !== '') {
+        if (!is_file($named)) {
+            throw new RuntimeException("NUSADB_SERVER_BIN names no file: {$named}");
+        }
+        return $named;
+    }
     $bases = [];
     $env = getenv('CARGO_TARGET_DIR');
     if ($env !== false && $env !== '') {
@@ -40,19 +54,19 @@ function server_binary(): ?string
     return null;
 }
 
-function free_port(): int
+function free_port(string $host): int
 {
-    $sock = stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
+    $sock = stream_socket_server("tcp://{$host}:0", $errno, $errstr);
     $name = stream_socket_get_name($sock, false);
     fclose($sock);
     return (int) substr($name, strrpos($name, ':') + 1);
 }
 
-function wait_ready(int $port): void
+function wait_ready(string $host, int $port): void
 {
     $deadline = microtime(true) + 15.0;
     while (microtime(true) < $deadline) {
-        $c = @stream_socket_client("tcp://127.0.0.1:{$port}", $errno, $errstr, 0.5);
+        $c = @stream_socket_client("tcp://{$host}:{$port}", $errno, $errstr, 0.5);
         if ($c !== false) {
             fclose($c);
             return;
@@ -63,23 +77,25 @@ function wait_ready(int $port): void
 }
 
 /** @return array{0:resource,1:int,2:string} process, port, data dir */
-function start_server(array $extra = []): array
+function start_server(array $extra = [], string $host = '127.0.0.1'): array
 {
     $bin = server_binary();
     if ($bin === null) {
-        fwrite(STDERR, "SKIP: nusadb-server binary not found; run `cargo build -p nusadb-server`\n");
+        fwrite(STDERR, "SKIP: nusadb-server binary not found; set NUSADB_SERVER_BIN\n");
         exit(0);
     }
-    $port = free_port();
+    $port = free_port($host);
     $dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nusadb-php-' . bin2hex(random_bytes(6));
     mkdir($dir);
-    $cmd = array_merge([$bin, '--listen', "127.0.0.1:{$port}", '--data-dir', $dir], $extra);
+    $cmd = array_merge([$bin, '--listen', "{$host}:{$port}", '--data-dir', $dir], $extra);
     // PHP 7.2 proc_open takes a command STRING (the array form is 7.4+), so quote each argument.
     $cmdStr = implode(' ', array_map('escapeshellarg', $cmd));
     if (DIRECTORY_SEPARATOR === '\\') {
         // proc_open runs the string via `cmd /c`, which strips the outer quote pair; wrapping the
         // whole command in an extra pair preserves the per-argument quoting.
         $cmdStr = '"' . $cmdStr . '"';
+    } else {
+        $cmdStr = 'exec ' . $cmdStr; // so that stopping the process stops the server, not a shell
     }
     $nullDevice = DIRECTORY_SEPARATOR === '/' ? '/dev/null' : 'NUL';
     $descriptors = [0 => ['pipe', 'r'], 1 => ['file', $nullDevice, 'w'], 2 => ['file', $nullDevice, 'w']];
@@ -89,26 +105,8 @@ function start_server(array $extra = []): array
     if (!is_resource($proc)) {
         throw new RuntimeException('failed to start server');
     }
-    wait_ready($port);
+    wait_ready($host, $port);
     return [$proc, $port, $dir];
-}
-
-function getenv_all(): array
-{
-    $env = [];
-    foreach ($_ENV as $k => $v) {
-        $env[$k] = $v;
-    }
-    if (empty($env)) {
-        // $_ENV may be empty depending on variables_order; fall back to getenv.
-        foreach (['PATH', 'SystemRoot', 'TEMP', 'TMP', 'CARGO_TARGET_DIR'] as $k) {
-            $v = getenv($k);
-            if ($v !== false) {
-                $env[$k] = $v;
-            }
-        }
-    }
-    return $env;
 }
 
 function stop_server(array $server): void
@@ -116,8 +114,84 @@ function stop_server(array $server): void
     [$proc, , $dir] = $server;
     proc_terminate($proc);
     proc_close($proc);
-    @array_map('unlink', glob($dir . DIRECTORY_SEPARATOR . '*') ?: []);
-    @rmdir($dir);
+    remove_tree($dir);
+}
+
+function remove_tree(string $path): void
+{
+    if (is_dir($path) && !is_link($path)) {
+        foreach (array_diff(scandir($path) ?: [], ['.', '..']) as $entry) {
+            remove_tree($path . DIRECTORY_SEPARATOR . $entry);
+        }
+        @rmdir($path);
+    } else {
+        @unlink($path);
+    }
+}
+
+/**
+ * Make a CA, a server certificate for 127.0.0.1 and a client certificate, in a new directory. They
+ * are made on every run so that no key is kept in the repository.
+ *
+ * @return array<string,string> paths of ca, cert, key, client_cert and client_key
+ */
+function make_certificates(): array
+{
+    $dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nusadb-php-tls-' . bin2hex(random_bytes(6));
+    mkdir($dir, 0700);
+    $config = $dir . DIRECTORY_SEPARATOR . 'openssl.cnf';
+    file_put_contents($config, "[req]\ndistinguished_name = dn\n[dn]\n"
+        . "[ca]\nbasicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign\n"
+        . "[server]\nbasicConstraints = CA:FALSE\nextendedKeyUsage = serverAuth\nsubjectAltName = IP:127.0.0.1\n"
+        . "[client]\nbasicConstraints = CA:FALSE\nextendedKeyUsage = clientAuth\n");
+    $make = function (string $name, $issuer, $issuerKey, int $serial) use ($config): array {
+        $options = [
+            'config' => $config, 'x509_extensions' => $name, 'digest_alg' => 'sha256',
+            'private_key_type' => OPENSSL_KEYTYPE_RSA, 'private_key_bits' => 2048,
+        ];
+        $key = openssl_pkey_new($options);
+        $csr = openssl_csr_new(['commonName' => "nusadb test {$name}"], $key, $options);
+        $cert = openssl_csr_sign($csr, $issuer, $issuerKey ?? $key, 1, $options, $serial);
+        if ($cert === false) {
+            throw new RuntimeException('cannot make a certificate: ' . openssl_error_string());
+        }
+        openssl_x509_export($cert, $certPem);
+        openssl_pkey_export($key, $keyPem, null, $options);
+        return [$cert, $key, $certPem, $keyPem];
+    };
+    [$ca, $caKey, $caPem] = $make('ca', null, null, 1);
+    [, , $certPem, $keyPem] = $make('server', $ca, $caKey, 2);
+    [, , $clientPem, $clientKeyPem] = $make('client', $ca, $caKey, 3);
+    $files = [
+        'ca' => $caPem, 'cert' => $certPem, 'key' => $keyPem,
+        'client_cert' => $clientPem, 'client_key' => $clientKeyPem,
+    ];
+    $paths = ['dir' => $dir];
+    foreach ($files as $name => $pem) {
+        $paths[$name] = $dir . DIRECTORY_SEPARATOR . $name . '.pem';
+        file_put_contents($paths[$name], $pem);
+    }
+    return $paths;
+}
+
+/** A stream whose writes throw, to leave a COPY response half read. */
+final class ThrowingStream
+{
+    public $context;
+
+    public function stream_open(string $path, string $mode, int $options, ?string &$opened): bool
+    {
+        return true;
+    }
+
+    public function stream_write(string $data): int
+    {
+        throw new LogicException('sink failed');
+    }
+
+    public function stream_close(): void
+    {
+    }
 }
 
 $passed = 0;
@@ -133,6 +207,10 @@ function check(string $name, callable $fn): void
     } catch (Throwable $t) {
         $failed++;
         echo "FAIL - {$name}\n      {$t->getMessage()}\n";
+        if (getenv('GITHUB_ACTIONS') === 'true') {
+            $message = strtr("{$name}: {$t->getMessage()}", ['%' => '%25', "\r" => '%0D', "\n" => '%0A']);
+            echo "::error::{$message}\n"; // shown on the run's page, without opening the log
+        }
     }
 }
 
@@ -141,6 +219,18 @@ function expect(bool $cond, string $what): void
     if (!$cond) {
         throw new RuntimeException("expectation failed: {$what}");
     }
+}
+
+/** Expect $fn to throw a NusaException with this SQLSTATE. */
+function expect_error(string $sqlState, callable $fn): void
+{
+    try {
+        $fn();
+    } catch (NusaException $e) {
+        expect($e->getSqlState() === $sqlState, "SQLSTATE {$e->getSqlState()} == {$sqlState}: {$e->getMessage()}");
+        return;
+    }
+    throw new RuntimeException("expectation failed: SQLSTATE {$sqlState}, but nothing was thrown");
 }
 
 $trust = start_server();
@@ -411,9 +501,428 @@ try {
         $conn->rollBack();
         $conn->close();
     });
+
+    check('parameters reach the column unchanged', function () use ($dsn) {
+        $conn = new Connection($dsn, 'u');
+        $zoned = new DateTimeImmutable('2026-01-02 03:04:05.678', new DateTimeZone('+02:00'));
+        // [column type, bound value, value read back]
+        $cases = [
+            ['BIGINT', 5, 5],
+            ['BIGINT', '9007199254740993', 9007199254740993],
+            ['BIGINT', 5.0, 5],
+            ['FLOAT', 0.1 + 0.2, 0.1 + 0.2],
+            ['FLOAT', 1.0E+25, 1.0E+25],
+            ['FLOAT', -1.5E-9, -1.5E-9],
+            ['FLOAT', INF, INF],
+            ['FLOAT', '1.5', 1.5],
+            ['NUMERIC(20,2)', '1.50', '1.50'],
+            ['NUMERIC(20,2)', 1.25, '1.25'],
+            ['TEXT', '007', '007'],
+            ['TEXT', 'true', 'true'],
+            ['TEXT', '1e3', '1e3'],
+            ['TEXT', '', ''],
+            ['TEXT', 5, '5'],
+            ['BOOL', false, false],
+            ['BOOL', 't', true],
+            ['BYTEA', new Binary("\x00\xff'\\"), "\x00\xff'\\"],
+            ['BYTEA', '\x00ff', "\x00\xff"],
+            ['DATE', '2026-01-02', '2026-01-02'],
+            ['DATE', $zoned, '2026-01-02'],
+            ['TIME', $zoned, '03:04:05.678'],
+            ['TIMETZ', $zoned, '03:04:05.678+02'],
+            ['TIMESTAMP', $zoned, '2026-01-02 03:04:05.678'],
+            ['TIMESTAMPTZ', $zoned, '2026-01-02 01:04:05.678+00'],
+            ['INTERVAL', '1 day 02:00:00', '1 day 02:00:00'],
+            ['UUID', '550e8400-e29b-41d4-a716-446655440000', '550e8400-e29b-41d4-a716-446655440000'],
+            ['JSON', ['a' => [1, 'b']], ['a' => [1, 'b']]],
+            ['JSON', '{"a": 1}', ['a' => 1]],
+            ['INT[]', [1, 2, null], ['1', '2', null]],
+            ['TEXT[]', ['a"b', 'c\\d', 'NULL', 'x,y', ''], ['a"b', 'c\\d', 'NULL', 'x,y', '']],
+            ['VECTOR(3)', [1, 2.5, 3], '[1,2.5,3]'],
+            ['INET', '10.0.0.1', '10.0.0.1'],
+            ['MACADDR', '08:00:2b:01:02:03', '08:00:2b:01:02:03'],
+            ['BIT(3)', '101', '101'],
+            ['INT4RANGE', '[1,5)', '[1,5)'],
+        ];
+        foreach ($cases as $i => [$type, $value, $want]) {
+            $label = "{$type} case {$i}";
+            $conn->exec("CREATE TABLE php_param_{$i} (v {$type})");
+            $conn->prepare("INSERT INTO php_param_{$i} VALUES (\$1)")->execute([$value]);
+            $got = $conn->query("SELECT v FROM php_param_{$i}")->fetchColumn();
+            expect($got === $want, "{$label}: got " . var_export($got, true));
+            $same = $conn->prepare("SELECT count(*) FROM php_param_{$i} WHERE v = \$1");
+            $same->execute([$value]);
+            expect($same->fetchColumn() === 1, "{$label}: compares equal to itself");
+        }
+        $conn->close();
+    });
+
+    check('float parameters ignore the locale', function () use ($dsn) {
+        $before = setlocale(LC_ALL, '0');
+        setlocale(LC_ALL, 'de_DE.UTF-8', 'de_DE', 'C');
+        try {
+            $conn = new Connection($dsn, 'u');
+            $stmt = $conn->prepare('SELECT CAST($1 AS FLOAT)');
+            $stmt->execute([1234.5]);
+            expect($stmt->fetchColumn() === 1234.5, 'float arrives whole');
+            $conn->close();
+        } finally {
+            setlocale(LC_ALL, $before);
+        }
+    });
+
+    check('values that cannot be bound are refused', function () use ($dsn) {
+        $conn = new Connection($dsn, 'u');
+        $conn->exec('CREATE TABLE php_refused (t TEXT, b BYTEA)');
+        $text = $conn->prepare('INSERT INTO php_refused (t) VALUES ($1)');
+        expect_error('42804', function () use ($text) {
+            $text->execute([['a']]);
+        });
+        expect_error('42804', function () use ($text) {
+            $text->execute([new stdClass()]);
+        });
+        $bytes = $conn->prepare('INSERT INTO php_refused (b) VALUES ($1)');
+        expect_error('22P02', function () use ($bytes) {
+            $bytes->execute(["\xff\x00"]);
+        });
+        expect($conn->query('SELECT count(*) FROM php_refused')->fetchColumn() === 0, 'nothing was stored');
+        $conn->close();
+    });
+
+    check('a prepared statement takes values of changing types', function () use ($dsn) {
+        $conn = new Connection($dsn, 'u');
+        $conn->exec('CREATE TABLE php_retype (n NUMERIC, t TEXT)');
+        $stmt = $conn->prepare('INSERT INTO php_retype VALUES ($1, $2)');
+        foreach ([[1, 'a'], [null, null], ['2.5', 7], [3.25, 'b'], [4, 'c']] as $params) {
+            $stmt->execute($params);
+        }
+        $rows = $conn->query('SELECT n, t FROM php_retype')->fetchAll(Statement::FETCH_NUM);
+        expect($rows === [['1', 'a'], [null, null], ['2.5', '7'], ['3.25', 'b'], ['4', 'c']], 'all rows stored');
+        // A statement the server refused can be executed again.
+        expect_error('22P02', function () use ($stmt) {
+            $stmt->execute(['abc', 'x']);
+        });
+        $stmt->execute([5, 'd']);
+        expect($stmt->rowCount() === 1, 'usable after an error');
+        $conn->close();
+    });
+
+    check('JSON keeps numbers PHP cannot hold', function () use ($dsn) {
+        $conn = new Connection($dsn, 'u');
+        $got = $conn->query("SELECT JSON '{\"n\": 12345678901234567890}'")->fetchColumn();
+        expect($got === ['n' => '12345678901234567890'], 'big number as a string');
+        $conn->close();
+    });
+
+    check('several statements give several result sets', function () use ($dsn) {
+        $conn = new Connection($dsn, 'u');
+        $stmt = $conn->query('SELECT 1 AS a; SELECT 2 AS b, 3 AS c');
+        expect($stmt->fetchAll() === [['a' => 1]], 'first result');
+        expect($stmt->nextRowset(), 'there is a second result');
+        expect($stmt->columnCount() === 2, 'the second has its own columns');
+        expect($stmt->fetchAll() === [['b' => 2, 'c' => 3]], 'second result');
+        expect(!$stmt->nextRowset(), 'there is no third');
+        $conn->close();
+    });
+
+    check('COPY through the wrong method is refused', function () use ($dsn) {
+        $conn = new Connection($dsn, 'u');
+        $conn->exec('CREATE TABLE php_copy_misuse (id INT)');
+        $conn->exec('INSERT INTO php_copy_misuse VALUES (1)');
+        $in = 'COPY php_copy_misuse FROM STDIN';
+        $out = 'COPY php_copy_misuse TO STDOUT';
+        $sink = fopen('php://temp', 'r+');
+        $calls = [
+            function () use ($conn, $in) {
+                $conn->exec($in);
+            },
+            function () use ($conn, $out) {
+                $conn->query($out);
+            },
+            function () use ($conn, $out) {
+                $conn->copyIn($out, "2\n");
+            },
+            function () use ($conn, $in, $sink) {
+                $conn->copyOut($in, $sink);
+            },
+        ];
+        foreach ($calls as $call) {
+            expect_error('0A000', $call);
+            expect($conn->query('SELECT count(*) FROM php_copy_misuse')->fetchColumn() === 1, 'connection usable');
+        }
+        // A sink that takes nothing is an error, not a complete export.
+        $readOnly = fopen('php://memory', 'r');
+        expect_error('58030', function () use ($conn, $out, $readOnly) {
+            @$conn->copyOut($out, $readOnly);
+        });
+        expect($conn->query('SELECT 7')->fetchColumn() === 7, 'connection usable');
+        $conn->close();
+    });
+
+    check('commit of a failed transaction throws', function () use ($dsn) {
+        $conn = new Connection($dsn, 'u');
+        $conn->exec('CREATE TABLE php_failed_tx (id INT PRIMARY KEY)');
+        $conn->beginTransaction();
+        $conn->exec('INSERT INTO php_failed_tx VALUES (1)');
+        expect_error('23505', function () use ($conn) {
+            $conn->exec('INSERT INTO php_failed_tx VALUES (1)');
+        });
+        expect_error('25P02', function () use ($conn) {
+            $conn->commit();
+        });
+        expect(!$conn->inTransaction(), 'the transaction is over');
+        expect($conn->query('SELECT count(*) FROM php_failed_tx')->fetchColumn() === 0, 'nothing was stored');
+        $conn->close();
+    });
+
+    check('transaction state follows the server', function () use ($dsn) {
+        $conn = new Connection($dsn, 'u');
+        $conn->exec('BEGIN');
+        expect($conn->inTransaction(), 'after a plain BEGIN');
+        expect($conn->rollBack(), 'rollBack ends it');
+        expect(!$conn->inTransaction(), 'after the rollback');
+        // A COMMIT that fails ends the transaction too.
+        $conn->exec('CREATE TABLE php_parent (id INT PRIMARY KEY)');
+        $conn->exec('CREATE TABLE php_child (id INT REFERENCES php_parent(id) DEFERRABLE INITIALLY DEFERRED)');
+        $conn->beginTransaction();
+        $conn->exec('INSERT INTO php_child VALUES (99)');
+        expect_error('23503', function () use ($conn) {
+            $conn->commit();
+        });
+        expect(!$conn->inTransaction(), 'after the failed commit');
+        expect($conn->beginTransaction(), 'a new one can begin');
+        $conn->close();
+    });
+
+    check('a statement outlasts default_socket_timeout', function () use ($dsn) {
+        $before = ini_set('default_socket_timeout', '1');
+        try {
+            $conn = new Connection($dsn, 'u');
+            // How long a query takes depends on the machine: double it until it outlasts the limit.
+            $rows = 5000000;
+            do {
+                $rows *= 2;
+                $start = microtime(true);
+                $got = $conn->query("SELECT count(*) FROM generate_series(1, {$rows}) g")->fetchColumn();
+                expect($got === $rows, 'result of the slow query');
+            } while (microtime(true) - $start < 1.5);
+            expect($conn->query('SELECT 2')->fetchColumn() === 2, 'the next query gets its own result');
+            $conn->close();
+        } finally {
+            ini_set('default_socket_timeout', $before);
+        }
+    });
+
+    check('timeout cancels the statement', function () use ($dsn) {
+        $conn = new Connection($dsn . ';timeout=0.5', 'u');
+        $start = microtime(true);
+        expect_error('57014', function () use ($conn) {
+            $conn->query(SLOW_QUERY);
+        });
+        expect(microtime(true) - $start < 8.0, 'it did not run to its end');
+        expect($conn->query('SELECT 3')->fetchColumn() === 3, 'the next query gets its own result');
+        $conn->close();
+    });
+
+    if (function_exists('pcntl_alarm')) {
+        check('cancel() from a signal handler', function () use ($dsn) {
+            $conn = new Connection($dsn, 'u');
+            pcntl_async_signals(true);
+            pcntl_signal(SIGALRM, function () use ($conn) {
+                $conn->cancel();
+            });
+            pcntl_alarm(1);
+            try {
+                expect_error('57014', function () use ($conn) {
+                    $conn->query(SLOW_QUERY);
+                });
+            } finally {
+                pcntl_alarm(0);
+                pcntl_signal(SIGALRM, SIG_DFL);
+            }
+            expect($conn->query('SELECT 4')->fetchColumn() === 4, 'connection usable');
+            $conn->close();
+        });
+    }
+
+    check('an abandoned response never reaches a later query', function () use ($dsn) {
+        $conn = new Connection($dsn, 'u');
+        stream_wrapper_register('nusathrow', ThrowingStream::class);
+        try {
+            $conn->copyOut('COPY (SELECT 1) TO STDOUT', fopen('nusathrow://x', 'w'));
+            throw new RuntimeException('the sink did not throw');
+        } catch (LogicException $e) {
+            // The sink's own exception left the rest of the response unread.
+        } finally {
+            stream_wrapper_unregister('nusathrow');
+        }
+        expect_error('08006', function () use ($conn) {
+            $conn->query('SELECT 5');
+        });
+        expect_error('08003', function () use ($conn) {
+            $conn->query('SELECT 6');
+        });
+    });
+
+    check('a closed connection says so', function () use ($dsn) {
+        $conn = new Connection($dsn, 'u');
+        $stmt = $conn->prepare('SELECT 1');
+        $conn->close();
+        $conn->close();
+        expect_error('08003', function () use ($conn) {
+            $conn->query('SELECT 1');
+        });
+        expect_error('08003', function () use ($stmt) {
+            $stmt->execute();
+        });
+    });
+
+    check('unused prepared statements are freed', function () use ($dsn) {
+        $conn = new Connection($dsn, 'u');
+        $stmt = $conn->prepare('SELECT 1');
+        $name = 'nusa_stmt_1';
+        expect(count($conn->runStatement($name, [], null, [])['sets']) === 1, 'the statement is there');
+        unset($stmt);
+        expect($conn->query('SELECT 8')->fetchColumn() === 8, 'the request that frees it');
+        expect_error('26000', function () use ($conn, $name) {
+            $conn->runStatement($name, [], null, []);
+        });
+        $conn->close();
+    });
+
+    check('DSN mistakes are refused', function () use ($dsn) {
+        $mistakes = ['sslmode=require', 'tls=yes', 'tls_ca=/x', 'timeout=soon', 'connect_timeout=0'];
+        foreach ($mistakes as $option) {
+            expect_error('08001', function () use ($dsn, $option) {
+                new Connection("{$dsn};{$option}", 'u');
+            });
+        }
+    });
+
+    check('truncated messages are refused', function () {
+        expect_error('08P01', function () {
+            (new Reader("\x00\x00\x00\x09abc"))->str();
+        });
+    });
 } finally {
     stop_server($trust);
 }
+
+$probe = @stream_socket_server('tcp://[::1]:0');
+if ($probe !== false) {
+    fclose($probe);
+    $ipv6 = start_server([], '[::1]');
+    try {
+        check('IPv6 host', function () use ($ipv6) {
+            foreach (['::1', '[::1]'] as $host) {
+                $conn = new Connection("nusadb:host={$host};port={$ipv6[1]}", 'u');
+                expect($conn->query('SELECT 1')->fetchColumn() === 1, $host);
+                $conn->close();
+            }
+        });
+    } finally {
+        stop_server($ipv6);
+    }
+} else {
+    echo "skip - IPv6 host (no IPv6 here)\n";
+}
+
+if (!extension_loaded('openssl') || !defined('STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT')) {
+    check('TLS without TLS 1.3 support is refused', function () {
+        expect_error('08001', function () {
+            new Connection('nusadb:host=127.0.0.1;port=1;tls=true', 'u');
+        });
+    });
+} else {
+    $certs = make_certificates();
+    $tls = start_server(['--tls-cert', $certs['cert'], '--tls-key', $certs['key'], '--auth-user', 'alice:secret']);
+    try {
+        $dsn = "nusadb:host=127.0.0.1;port={$tls[1]}";
+
+        check('TLS with a verified certificate', function () use ($dsn, $certs) {
+            $conn = new Connection("{$dsn};tls=true;tls_ca={$certs['ca']}", 'alice', 'secret');
+            $stmt = $conn->prepare('SELECT length($1)');
+            $stmt->execute([str_repeat('x', 3000000)]);
+            expect($stmt->fetchColumn() === 3000000, 'a large parameter arrives whole');
+            $big = $conn->query("SELECT repeat('y', 3000000)")->fetchColumn();
+            expect($big === str_repeat('y', 3000000), 'a large value comes back whole');
+            expect($conn->pollNotification(200) === null, 'polling waits and returns');
+            $conn->listen('tls_chan');
+            $conn->notify('tls_chan', 'hi');
+            $note = $conn->pollNotification(5000);
+            expect($note !== null && $note->payload === 'hi', 'a notification arrives');
+            $conn->close();
+        });
+
+        check('TLS refuses what it cannot verify', function () use ($dsn, $certs) {
+            expect_error('08001', function () use ($dsn) {
+                new Connection("{$dsn};tls=true", 'alice', 'secret');
+            });
+            $other = "{$dsn};tls=true;tls_ca={$certs['ca']};tls_server_name=other.example";
+            expect_error('08001', function () use ($other) {
+                new Connection($other, 'alice', 'secret');
+            });
+        });
+
+        check('TLS without verification', function () use ($dsn) {
+            $conn = new Connection("{$dsn};tls=skip-verify", 'alice', 'secret');
+            expect($conn->query('SELECT 1')->fetchColumn() === 1, 'query');
+            $conn->close();
+        });
+
+        check('TLS timeout cancels over TLS', function () use ($dsn, $certs) {
+            $conn = new Connection("{$dsn};tls=true;tls_ca={$certs['ca']};timeout=1.5", 'alice', 'secret');
+            expect_error('57014', function () use ($conn) {
+                $conn->query(SLOW_QUERY);
+            });
+            expect($conn->query('SELECT 1')->fetchColumn() === 1, 'connection usable');
+            $conn->close();
+        });
+
+        check('a plain connection to a TLS server fails in time', function () use ($dsn) {
+            $start = microtime(true);
+            expect_error('08006', function () use ($dsn) {
+                new Connection("{$dsn};connect_timeout=2", 'alice', 'secret');
+            });
+            expect(microtime(true) - $start < 5.0, 'within the connect timeout');
+        });
+    } finally {
+        stop_server($tls);
+    }
+
+    $mutual = start_server([
+        '--tls-cert', $certs['cert'], '--tls-key', $certs['key'], '--tls-client-ca', $certs['ca'],
+    ]);
+    try {
+        check('TLS client certificate', function () use ($mutual, $certs) {
+            $dsn = "nusadb:host=127.0.0.1;port={$mutual[1]};tls=true;tls_ca={$certs['ca']}";
+            $threw = false;
+            try {
+                new Connection($dsn, 'u');
+            } catch (NusaException $e) {
+                $threw = true;
+            }
+            expect($threw, 'refused without a certificate');
+            $conn = new Connection("{$dsn};tls_cert={$certs['client_cert']};tls_key={$certs['client_key']}", 'u');
+            expect($conn->query('SELECT 1')->fetchColumn() === 1, 'accepted with one');
+            $conn->close();
+        });
+    } finally {
+        stop_server($mutual);
+        remove_tree($certs['dir']);
+    }
+}
+
+check('SCRAM escapes the user name', function () {
+    $first = Scram::start('a,b=c')->fullClientFirst;
+    expect(strpos($first, 'n=a=2Cb=3Dc,r=') !== false, $first);
+});
+
+check('SCRAM refuses a nonce that is not an extension of its own', function () {
+    expect_error('28000', function () {
+        Scram::start('u')->clientFinal('pw', 'r=someone-else,s=' . base64_encode('salt') . ',i=4096');
+    });
+});
 
 $auth = start_server(['--auth-user', 'alice:secret']);
 try {

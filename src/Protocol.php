@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace NusaDB;
 
 /**
- * Low-level Nusa Wire Protocol codec (docs/wire-protocol.md, PROTOCOL_VERSION 1.1).
+ * Low-level Nusa Wire Protocol codec (docs/wire-protocol.md, PROTOCOL_VERSION 1.4).
  *
  * A frame is [type:u8][len:u32][payload]; len is the total including the 5-byte header.
  * Big-endian throughout; strings are [len:u32][utf8 bytes], not null-terminated.
@@ -14,9 +14,9 @@ final class Protocol
 {
     public const MAGIC = 0x4E555341; // "NUSA"
     public const MAJOR = 1;
-    // Request minor 1 to receive the typed RowDescription (per-column type tags). A 1.0 server
-    // ignores it and answers with the classic untyped form, which the driver still handles.
-    public const MINOR = 1;
+    // Request minor 4 to receive column types and the types of a statement's parameters. An older
+    // server answers at its own minor, in the older forms, which the driver still handles.
+    public const MINOR = 4;
     public const HEADER_LEN = 5;
     public const MAX_FRAME_LEN = 268435456; // 256 MiB
     public const SCRAM_MECHANISM = 'SCRAM-SHA-256';
@@ -27,6 +27,8 @@ final class Protocol
     public const T_PARSE = 0x50;
     public const T_BIND = 0x42;
     public const T_DESCRIBE = 0x44;
+    public const T_CLOSE = 0x43;
+    public const T_CANCEL = 0x4B;
     public const T_EXECUTE = 0x45;
     public const T_SYNC = 0x59;
     public const T_SASL_INITIAL = 0x70;
@@ -44,6 +46,8 @@ final class Protocol
     public const B_ERROR = 0x45;
     public const B_ROW_DESCRIPTION = 0x54;
     public const B_ROW_DESCRIPTION_TYPED = 0x79; // 'y' — protocol 1.1 (typed columns)
+    public const B_ROW_DESCRIPTION_META = 0x6D; // 'm' - protocol 1.4 (typed columns with metadata)
+    public const B_PARAMETER_DESCRIPTION = 0x74; // 't' - with type tags from protocol 1.4
     public const B_DATA_ROW = 0x44;
     public const B_COPY_IN = 0x47;   // 'G' — CopyInResponse (§12.1)
     public const B_COPY_OUT = 0x48;  // 'H' — CopyOutResponse (§12.2)
@@ -57,13 +61,39 @@ final class Protocol
         0x00 => 'UNKNOWN', 0x01 => 'BOOL', 0x02 => 'INT', 0x03 => 'FLOAT', 0x04 => 'NUMERIC',
         0x05 => 'TEXT', 0x06 => 'BYTES', 0x07 => 'DATE', 0x08 => 'TIME', 0x09 => 'TIMETZ',
         0x0A => 'TIMESTAMP', 0x0B => 'TIMESTAMPTZ', 0x0C => 'INTERVAL', 0x0D => 'UUID',
-        0x0E => 'JSON', 0x0F => 'ARRAY', 0x10 => 'VECTOR',
+        0x0E => 'JSON', 0x0F => 'ARRAY', 0x10 => 'VECTOR', 0x11 => 'MACADDR', 0x12 => 'INET',
+        0x13 => 'CIDR', 0x14 => 'BIT', 0x15 => 'VARBIT', 0x16 => 'RANGE', 0x17 => 'MACADDR8',
+        0x18 => 'GEOMETRY', 0x19 => 'TSVECTOR', 0x1A => 'TSQUERY', 0x1B => 'XML',
     ];
+
+    public const TAG_UNKNOWN = 0x00;
+    public const TAG_BOOL = 0x01;
+    public const TAG_INT = 0x02;
+    public const TAG_FLOAT = 0x03;
+    public const TAG_NUMERIC = 0x04;
+    public const TAG_TEXT = 0x05;
+    public const TAG_BYTES = 0x06;
+    public const TAG_DATE = 0x07;
+    public const TAG_TIME = 0x08;
+    public const TAG_TIMETZ = 0x09;
+    public const TAG_TIMESTAMP = 0x0A;
+    public const TAG_TIMESTAMPTZ = 0x0B;
+    public const TAG_JSON = 0x0E;
+    public const TAG_ARRAY = 0x0F;
+    public const TAG_VECTOR = 0x10;
+    public const TAG_RANGE = 0x16;
+    public const TAG_GEOMETRY = 0x18;
+    /** The bit set over the element's tag for an array whose element type is known (protocol 1.2). */
+    public const TAG_ARRAY_OF = 0x80;
+
+    // Transaction status bytes of ReadyForQuery (wire-protocol.md section 8.1).
+    public const TX_IDLE = 'I';
+    public const TX_FAILED = 'E';
 
     /** Canonical type name for a RowDescriptionTyped type tag (UNKNOWN if unrecognised). */
     public static function typeName(int $tag): string
     {
-        return self::TYPE_TAGS[$tag] ?? 'UNKNOWN';
+        return ($tag & self::TAG_ARRAY_OF) !== 0 ? 'ARRAY' : self::TYPE_TAGS[$tag] ?? 'UNKNOWN';
     }
 
     // Auth sub-codes.
@@ -119,9 +149,11 @@ final class Protocol
         return self::frame(self::T_QUERY, self::str($sql));
     }
 
-    public static function parse(string $name, string $sql): string
+    /** @param int[] $types one type tag per parameter; none, or TAG_UNKNOWN, leaves it to the server */
+    public static function parse(string $name, string $sql, array $types = []): string
     {
-        return self::frame(self::T_PARSE, self::str($name) . self::str($sql) . self::u16(0));
+        $tags = implode('', array_map('chr', $types));
+        return self::frame(self::T_PARSE, self::str($name) . self::str($sql) . self::u16(count($types)) . $tags);
     }
 
     public static function bind(string $portal, string $statement, array $values): string
@@ -135,6 +167,21 @@ final class Protocol
     public static function describePortal(string $name): string
     {
         return self::frame(self::T_DESCRIBE, 'P' . self::str($name));
+    }
+
+    public static function describeStatement(string $name): string
+    {
+        return self::frame(self::T_DESCRIBE, 'S' . self::str($name));
+    }
+
+    public static function closeStatement(string $name): string
+    {
+        return self::frame(self::T_CLOSE, 'S' . self::str($name));
+    }
+
+    public static function cancel(int $pid, int $secret): string
+    {
+        return self::frame(self::T_CANCEL, self::u32($pid) . self::u32($secret));
     }
 
     public static function execute(string $portal, int $maxRows = 0): string
@@ -178,7 +225,7 @@ final class Protocol
     }
 }
 
-/** Reads the protocol's primitive encodings from a payload buffer. */
+/** Reads the protocol's primitive encodings from a payload buffer. Reading past its end throws. */
 final class Reader
 {
     /** @var string */
@@ -191,55 +238,47 @@ final class Reader
         $this->buf = $buf;
     }
 
-    public function u8(): int
+    public function take(int $n): string
     {
-        $v = ord($this->buf[$this->pos]);
-        $this->pos += 1;
-        return $v;
-    }
-
-    public function u16(): int
-    {
-        $v = unpack('n', substr($this->buf, $this->pos, 2))[1];
-        $this->pos += 2;
-        return $v;
-    }
-
-    public function u32(): int
-    {
-        $v = unpack('N', substr($this->buf, $this->pos, 4))[1];
-        $this->pos += 4;
-        return $v;
-    }
-
-    public function str(): string
-    {
-        $n = $this->u32();
-        $s = substr($this->buf, $this->pos, $n);
+        if ($n > strlen($this->buf) - $this->pos) {
+            throw new NusaException('nusadb: truncated message', '08P01');
+        }
+        $s = $n === 0 ? '' : substr($this->buf, $this->pos, $n);
         $this->pos += $n;
         return $s;
     }
 
-    public function rest(): string
+    public function u8(): int
     {
-        $s = substr($this->buf, $this->pos);
-        $this->pos = strlen($this->buf);
-        return $s;
+        return ord($this->take(1));
     }
 
+    public function u16(): int
+    {
+        return unpack('n', $this->take(2))[1];
+    }
+
+    public function u32(): int
+    {
+        return unpack('N', $this->take(4))[1];
+    }
+
+    public function str(): string
+    {
+        return $this->take($this->u32());
+    }
+
+    public function rest(): string
+    {
+        return $this->take(strlen($this->buf) - $this->pos);
+    }
     /** Decode a Fields list; a null entry is SQL NULL. */
     public function fields(): array
     {
         $n = $this->u16();
         $out = [];
         for ($i = 0; $i < $n; $i++) {
-            if ($this->u8() === 0) {
-                $out[] = null;
-            } else {
-                $len = $this->u32();
-                $out[] = substr($this->buf, $this->pos, $len);
-                $this->pos += $len;
-            }
+            $out[] = $this->u8() === 0 ? null : $this->str();
         }
         return $out;
     }

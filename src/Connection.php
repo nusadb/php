@@ -13,47 +13,45 @@ namespace NusaDB;
  */
 final class Connection
 {
-    /** @var resource */
-    private $sock;
+    private const CANCEL_GRACE = 10.0;
+
+    private const DSN_DEFAULTS = [
+        'host' => '127.0.0.1', 'port' => '5678', 'dbname' => 'nusadb',
+        'connect_timeout' => '10', 'timeout' => '0', 'tls' => 'false',
+    ];
+    private const DSN_TLS_KEYS = ['tls_ca', 'tls_cert', 'tls_key', 'tls_server_name'];
+
+    /** @var array */
+    private $config;
+    /** @var Transport|null null once the connection is closed or lost */
+    private $transport = null;
     /** @var int */
     private $counter = 0;
-    /** @var bool */
-    private $closed = false;
-    /** @var bool */
-    private $inTransaction = false;
+    /** @var bool whether a request's response has not been read to its end */
+    private $busy = false;
+    /** @var string the transaction status the server last reported */
+    private $txStatus = Protocol::TX_IDLE;
+    /** @var string[] statements no longer used, to be closed along with the next request */
+    private $released = [];
     /** @var array|null */
     public $backendKey = null;
     /** @var Notification[] Async LISTEN/NOTIFY messages buffered while reading other responses. */
     private $notifications = [];
 
     /**
-     * @param string $dsn      e.g. "nusadb:host=127.0.0.1;port=5678;dbname=nusadb"
+     * @param string $dsn      e.g. "nusadb:host=127.0.0.1;port=5678;dbname=nusadb;tls=true"
      */
     public function __construct(string $dsn, string $user = 'nusa-root', ?string $password = 'nusa-root')
     {
-        $params = self::parseDsn($dsn);
-        $host = $params['host'] ?? '127.0.0.1';
-        $port = (int) ($params['port'] ?? 5678);
-        $database = $params['dbname'] ?? 'nusadb';
-
-        $errno = 0;
-        $errstr = '';
-        // Disable Nagle's algorithm (tcp_nodelay, PHP 7.1+): the wire protocol is
-        // request/response, so coalescing small frames only adds delayed-ACK latency.
-        $ctx = stream_context_create(['socket' => ['tcp_nodelay' => true]]);
-        $sock = @stream_socket_client(
-            "tcp://{$host}:{$port}",
-            $errno,
-            $errstr,
-            10.0,
-            STREAM_CLIENT_CONNECT,
-            $ctx
-        );
-        if ($sock === false) {
-            throw new NusaException("nusadb: connect failed: {$errstr}", '08001');
+        $this->config = self::parseDsn($dsn);
+        $this->transport = Transport::open($this->config);
+        try {
+            $this->transport->setDeadline($this->config['connect_timeout']);
+            $this->handshake($user, $this->config['dbname'], $password);
+        } catch (\Throwable $e) {
+            $this->drop();
+            throw $e;
         }
-        $this->sock = $sock;
-        $this->handshake($user, $database, $password);
     }
 
     private static function parseDsn(string $dsn): array
@@ -62,48 +60,173 @@ final class Connection
         if (strncmp($dsn, $prefix, strlen($prefix)) !== 0) {
             throw new NusaException("nusadb: DSN must start with 'nusadb:'", '08001');
         }
-        $params = [];
+        $params = self::DSN_DEFAULTS;
         foreach (explode(';', substr($dsn, strlen($prefix))) as $pair) {
-            if ($pair === '') {
+            if (trim($pair) === '') {
                 continue;
             }
             [$k, $v] = array_pad(explode('=', $pair, 2), 2, '');
-            $params[trim($k)] = $v;
+            $k = trim($k);
+            // An option that is not known is refused: ignoring one such as a misspelt `tls` would
+            // quietly connect without it.
+            if (!isset(self::DSN_DEFAULTS[$k]) && !in_array($k, self::DSN_TLS_KEYS, true)) {
+                throw new NusaException("nusadb: unknown DSN option '{$k}'", '08001');
+            }
+            $params[$k] = $v;
+        }
+        $params['host'] = trim($params['host'], '[]'); // an IPv6 address may come in brackets
+        foreach (['connect_timeout', 'timeout'] as $k) {
+            if (!is_numeric($params[$k]) || $params[$k] < 0 || ($k === 'connect_timeout' && $params[$k] == 0)) {
+                throw new NusaException("nusadb: {$k} must be a number of seconds", '08001');
+            }
+            $params[$k] = (float) $params[$k];
+        }
+        if (!in_array($params['tls'], ['false', 'true', 'skip-verify'], true)) {
+            throw new NusaException("nusadb: tls must be true, false or skip-verify, not '{$params['tls']}'", '08001');
+        }
+        if ($params['tls'] === 'false' && array_intersect(self::DSN_TLS_KEYS, array_keys($params)) !== []) {
+            throw new NusaException('nusadb: tls_* options need tls=true', '08001');
         }
         return $params;
     }
 
-    private function send(string $frame): void
+    // --- requests and responses ---
+
+    /** Give the connection up: nothing more can be sent or read on it. */
+    private function drop(): void
     {
-        if (fwrite($this->sock, $frame) === false) {
-            throw new NusaException('nusadb: socket write failed', '08006');
+        if ($this->transport !== null) {
+            $this->transport->close();
+        }
+        $this->transport = null;
+        $this->busy = false;
+        $this->released = [];
+        $this->txStatus = Protocol::TX_IDLE;
+    }
+
+    /**
+     * Run $io on the transport. A failure there loses the connection.
+     *
+     * @return mixed
+     */
+    private function io(callable $io)
+    {
+        if ($this->transport === null) {
+            throw new NusaException('nusadb: the connection is closed', '08003');
+        }
+        try {
+            return $io($this->transport);
+        } catch (NusaException $e) {
+            $this->drop();
+            throw $e;
         }
     }
 
-    private function readExact(int $n): string
+    private function send(string $frames): void
     {
-        $buf = '';
-        while (strlen($buf) < $n) {
-            $chunk = fread($this->sock, $n - strlen($buf));
-            if ($chunk === false || $chunk === '') {
-                throw new NusaException('nusadb: server closed the connection', '08006');
-            }
-            $buf .= $chunk;
+        $this->io(static function (Transport $t) use ($frames): void {
+            $t->write($frames);
+        });
+    }
+
+    /** Send a request, whose response ends with ReadyForQuery. */
+    private function request(string $frames): void
+    {
+        if ($this->transport === null) {
+            throw new NusaException('nusadb: the connection is closed', '08003');
         }
-        return $buf;
+        if ($this->busy) {
+            // An earlier response was abandoned part way. Reading on would hand its rows to this
+            // request.
+            $this->drop();
+            throw new NusaException('nusadb: connection lost: an earlier response was not read to its end', '08006');
+        }
+        $closing = '';
+        foreach ($this->released as $name) {
+            $closing .= Protocol::closeStatement($name);
+        }
+        $this->released = [];
+        $this->busy = true;
+        $this->startTimer();
+        if ($closing !== '') {
+            $this->send($closing . Protocol::sync() . $frames);
+            $this->drainToReady();
+            $this->busy = true;
+            $this->startTimer();
+        } else {
+            $this->send($frames);
+        }
+    }
+
+    /** With a `timeout` in the DSN, cancel the statement when the server takes longer than that. */
+    private function startTimer(): void
+    {
+        $timeout = $this->config['timeout'];
+        if ($this->transport === null || $timeout <= 0.0) {
+            return;
+        }
+        $this->transport->setDeadline($timeout, function (): bool {
+            $this->cancel();
+            // The server answers a cancelled statement with an error; if it does not, give up.
+            $this->transport->setDeadline(self::CANCEL_GRACE);
+            return true;
+        });
+    }
+
+    /**
+     * Ask the server, over a connection of its own, to stop the statement this connection is
+     * running, which then fails with SQLSTATE 57014. For use from a signal handler while a statement
+     * is in progress; to limit every statement, set `timeout` in the DSN. Does nothing when the
+     * server cannot be reached.
+     */
+    public function cancel(): void
+    {
+        if ($this->transport === null || $this->backendKey === null) {
+            return;
+        }
+        $side = null;
+        try {
+            $side = Transport::open($this->config);
+            $side->setDeadline($this->config['connect_timeout']);
+            $side->write(Protocol::cancel($this->backendKey['pid'], $this->backendKey['secret']));
+            $side->read(1); // the server closes the connection once it has acted
+        } catch (NusaException $e) {
+            // That close, or a server that cannot be reached.
+        }
+        if ($side !== null) {
+            $side->close();
+        }
     }
 
     /** @return array{0:int,1:Reader} the message type and a reader over its payload */
     private function readMessage(): array
     {
-        $header = $this->readExact(Protocol::HEADER_LEN);
-        $type = ord($header[0]);
+        while (true) {
+            [$type, $r] = $this->io(static function (Transport $t): array {
+                return self::readFrame($t, $t->read(Protocol::HEADER_LEN));
+            });
+            if ($type === Protocol::B_NOTIFICATION) {
+                // A pending LISTEN/NOTIFY message can lead the next query's response; buffer it.
+                $this->notifications[] = self::decodeNotification($r);
+                continue;
+            }
+            if ($type === Protocol::B_READY) {
+                $this->busy = false;
+                $this->txStatus = $r->rest() ?: Protocol::TX_IDLE;
+                $this->transport->setDeadline(null);
+            }
+            return [$type, $r];
+        }
+    }
+
+    /** @return array{0:int,1:Reader} */
+    private static function readFrame(Transport $t, string $header): array
+    {
         $total = unpack('N', substr($header, 1, 4))[1];
         if ($total < Protocol::HEADER_LEN || $total > Protocol::MAX_FRAME_LEN) {
             throw new NusaException("nusadb: invalid frame length {$total}", '08P01');
         }
-        $payload = $total > Protocol::HEADER_LEN ? $this->readExact($total - Protocol::HEADER_LEN) : '';
-        return [$type, new Reader($payload)];
+        return [ord($header[0]), new Reader($t->read($total - Protocol::HEADER_LEN))];
     }
 
     private function handshake(string $user, string $database, ?string $password): void
@@ -170,97 +293,113 @@ final class Connection
         }
     }
 
-    /** @return array{columns:string[],column_types:array<?string>,rows:array<array<?string>>,tag:?string} */
-    public function collect(): array
+    /**
+     * Read a response to its end. Each statement that returns rows gives one entry of `sets`.
+     *
+     * @return array{sets:array<int,array>,tag:?string,param_types:int[]}
+     */
+    private function collect(): array
     {
-        $columns = [];
-        $columnTypes = [];
-        $rows = [];
-        $tag = null;
+        $result = ['sets' => [], 'tag' => null, 'param_types' => []];
         $error = null;
         while (true) {
             [$type, $r] = $this->readMessage();
             switch ($type) {
                 case Protocol::B_ROW_DESCRIPTION:
-                    $n = $r->u16();
-                    $columns = [];
-                    $columnTypes = [];
-                    for ($i = 0; $i < $n; $i++) {
-                        $columns[] = $r->str();
-                        $columnTypes[] = null;
-                    }
-                    break;
                 case Protocol::B_ROW_DESCRIPTION_TYPED:
-                    // Protocol 1.1: each column is a name plus a 1-byte type tag (§9.2).
-                    $n = $r->u16();
-                    $columns = [];
-                    $columnTypes = [];
-                    for ($i = 0; $i < $n; $i++) {
-                        $columns[] = $r->str();
-                        $columnTypes[] = Protocol::typeName($r->u8());
-                    }
+                case Protocol::B_ROW_DESCRIPTION_META:
+                    $result['sets'][] = self::decodeDescription($type, $r) + ['rows' => []];
                     break;
                 case Protocol::B_DATA_ROW:
-                    $rows[] = $r->fields();
+                    $result['sets'][count($result['sets']) - 1]['rows'][] = $r->fields();
                     break;
                 case Protocol::B_COMMAND_COMPLETE:
-                    $tag = $r->str();
+                    $result['tag'] = $r->str();
                     break;
-                case Protocol::B_NOTIFICATION:
-                    // A pending LISTEN/NOTIFY message can lead the next query's response; buffer it.
-                    $this->notifications[] = self::decodeNotification($r);
+                case Protocol::B_PARAMETER_DESCRIPTION:
+                    $count = $r->u16();
+                    $tags = $r->rest(); // empty before protocol 1.4
+                    $result['param_types'] = $tags === ''
+                        ? array_fill(0, $count, Protocol::TAG_UNKNOWN)
+                        : array_values(unpack('C*', $tags));
+                    break;
+                case Protocol::B_COPY_IN:
+                case Protocol::B_COPY_OUT:
+                    $error = $this->refuseCopy($type);
                     break;
                 case Protocol::B_ERROR:
-                    $error = self::serverError($r);
+                    $error = $error ?? self::serverError($r);
                     break;
                 case Protocol::B_READY:
                     if ($error !== null) {
                         throw $error;
                     }
-                    return ['columns' => $columns, 'column_types' => $columnTypes, 'rows' => $rows, 'tag' => $tag];
+                    return $result;
                 default:
                     break;
             }
         }
     }
 
+    /** @return array{columns:string[],column_types:array<?string>} */
+    private static function decodeDescription(int $type, Reader $r): array
+    {
+        $columns = [];
+        $columnTypes = [];
+        for ($n = $r->u16(); $n > 0; $n--) {
+            $columns[] = $r->str();
+            // From protocol 1.1 each column has a 1-byte type tag (§9.2), and from 1.4 metadata (§9.5).
+            $columnTypes[] = $type === Protocol::B_ROW_DESCRIPTION ? null : Protocol::typeName($r->u8());
+            if ($type === Protocol::B_ROW_DESCRIPTION_META) {
+                $r->take($r->u16());
+            }
+        }
+        return ['columns' => $columns, 'column_types' => $columnTypes];
+    }
+
+    /** @internal */
     public function runSimple(string $sql): array
     {
-        $this->send(Protocol::query($sql));
+        $this->request(Protocol::query($sql));
         return $this->collect();
     }
 
-    /** @param array<?string> $params */
-    public function runExtended(string $sql, array $params): array
-    {
-        $this->send(Protocol::parse('', $sql));
-        $this->send(Protocol::bind('', '', $params));
-        $this->send(Protocol::describePortal(''));
-        $this->send(Protocol::execute('', 0));
-        $this->send(Protocol::sync());
-        return $this->collect();
-    }
-
-    public function prepareWire(string $sql): string
+    /**
+     * Store $sql as a server-side statement.
+     *
+     * @internal
+     * @return array{0:string,1:int[]} its name, and the type tags of its parameters
+     */
+    public function prepareStatement(string $sql): array
     {
         $name = 'nusa_stmt_' . (++$this->counter);
-        $this->send(Protocol::parse($name, $sql));
-        $this->send(Protocol::sync());
-        $this->collect();
-        return $name;
+        $this->request(Protocol::parse($name, $sql) . Protocol::describeStatement($name) . Protocol::sync());
+        return [$name, $this->collect()['param_types']];
     }
 
-    /** @param array<?string> $params */
-    public function runPrepared(string $name, array $params): array
+    /**
+     * @internal
+     * @param array<?string> $values
+     * @param string|null    $sql    when set, the statement is parsed again first, with these $types
+     * @param int[]          $types
+     */
+    public function runStatement(string $name, array $values, ?string $sql, array $types): array
     {
-        $portal = 'nusa_portal_' . (++$this->counter);
-        $this->send(Protocol::bind($portal, $name, $params));
-        $this->send(Protocol::describePortal($portal));
-        $this->send(Protocol::execute($portal, 0));
-        $this->send(Protocol::sync());
+        $parse = $sql === null ? '' : Protocol::closeStatement($name) . Protocol::parse($name, $sql, $types);
+        $this->request(
+            $parse . Protocol::bind('', $name, $values) . Protocol::describePortal('')
+            . Protocol::execute('', 0) . Protocol::sync()
+        );
         return $this->collect();
     }
 
+    /** @internal */
+    public function releaseStatement(string $name): void
+    {
+        if ($this->transport !== null) {
+            $this->released[] = $name;
+        }
+    }
     // --- COPY bulk load / export (wire-protocol.md §12) ---
 
     /**
@@ -273,8 +412,9 @@ final class Connection
      */
     public function copyIn(string $sql, $source): int
     {
-        $this->send(Protocol::query($sql));
+        $this->request(Protocol::query($sql));
         $this->awaitCopyStart(Protocol::B_COPY_IN);
+        $this->transport->setDeadline(null); // sending the data takes its own time
         if (is_resource($source)) {
             while (!feof($source)) {
                 $chunk = fread($source, 65536);
@@ -293,6 +433,7 @@ final class Connection
                 $this->send(Protocol::copyData(substr($source, $off, 65536)));
             }
         }
+        $this->startTimer();
         $this->send(Protocol::copyDone());
         return $this->finishCopy();
     }
@@ -305,12 +446,16 @@ final class Connection
      */
     public function copyOut(string $sql, $sink): int
     {
-        $this->send(Protocol::query($sql));
+        $this->request(Protocol::query($sql));
         $this->awaitCopyStart(Protocol::B_COPY_OUT);
+        $written = true;
         while (true) {
             [$type, $r] = $this->readMessage();
             if ($type === Protocol::B_COPY_DATA) {
-                fwrite($sink, $r->rest());
+                $this->startTimer();
+                $data = $r->rest();
+                // After a failure the rest of the export is still read, to keep the connection usable.
+                $written = $written && fwrite($sink, $data) === strlen($data);
             } elseif ($type === Protocol::B_COPY_DONE) {
                 break;
             } elseif ($type === Protocol::B_ERROR) {
@@ -319,7 +464,22 @@ final class Connection
                 throw $err;
             }
         }
-        return $this->finishCopy();
+        $count = $this->finishCopy();
+        if (!$written) {
+            throw new NusaException('nusadb: writing the COPY data failed', '58030');
+        }
+        return $count;
+    }
+
+    /** Answer a COPY that was not run through the method for its direction. */
+    private function refuseCopy(int $type): NusaException
+    {
+        if ($type === Protocol::B_COPY_OUT) {
+            return new NusaException('nusadb: COPY ... TO STDOUT needs copyOut()', '0A000');
+        }
+        // The server now waits for data that will never come: refuse, or both sides wait.
+        $this->send(Protocol::copyFail('the statement was not run through copyIn()'));
+        return new NusaException('nusadb: COPY ... FROM STDIN needs copyIn()', '0A000');
     }
 
     private function awaitCopyStart(int $expected): void
@@ -329,8 +489,10 @@ final class Connection
             [$type, $r] = $this->readMessage();
             if ($type === $expected) {
                 return;
+            } elseif ($type === Protocol::B_COPY_IN || $type === Protocol::B_COPY_OUT) {
+                $error = $this->refuseCopy($type);
             } elseif ($type === Protocol::B_ERROR) {
-                $error = self::serverError($r);
+                $error = $error ?? self::serverError($r);
             } elseif ($type === Protocol::B_READY) {
                 throw $error ?? new NusaException('nusadb: COPY did not start', '08P01');
             }
@@ -421,37 +583,46 @@ final class Connection
 
     public function beginTransaction(): bool
     {
-        if ($this->inTransaction) {
+        if ($this->inTransaction()) {
             throw new NusaException('nusadb: there is already an active transaction', '25000');
         }
         $this->runSimple('BEGIN');
-        $this->inTransaction = true;
         return true;
     }
 
+    /**
+     * Commits. After a statement in the transaction failed, the server answers COMMIT by rolling
+     * back; that throws, as nothing was saved. The transaction is over either way.
+     */
     public function commit(): bool
     {
-        if (!$this->inTransaction) {
+        if (!$this->inTransaction()) {
             throw new NusaException('nusadb: there is no active transaction', '25000');
         }
-        $this->runSimple('COMMIT');
-        $this->inTransaction = false;
+        $failed = $this->txStatus === Protocol::TX_FAILED;
+        $tag = $this->runSimple('COMMIT')['tag'];
+        if ($failed || $tag === 'ROLLBACK') {
+            throw new NusaException(
+                'nusadb: an earlier statement failed, so the transaction was rolled back instead of committed',
+                '25P02'
+            );
+        }
         return true;
     }
 
     public function rollBack(): bool
     {
-        if (!$this->inTransaction) {
+        if (!$this->inTransaction()) {
             throw new NusaException('nusadb: there is no active transaction', '25000');
         }
         $this->runSimple('ROLLBACK');
-        $this->inTransaction = false;
         return true;
     }
 
+    /** Whether a transaction is open, including one begun with a plain BEGIN statement. */
     public function inTransaction(): bool
     {
-        return $this->inTransaction;
+        return $this->txStatus !== Protocol::TX_IDLE;
     }
 
     /**
@@ -460,7 +631,7 @@ final class Connection
      */
     public function savepoint(string $name): bool
     {
-        if (!$this->inTransaction) {
+        if (!$this->inTransaction()) {
             throw new NusaException('nusadb: no active transaction for a savepoint', '25000');
         }
         $this->runSimple('SAVEPOINT ' . self::quoteIdentifier($name));
@@ -470,7 +641,7 @@ final class Connection
     /** Rolls back to a savepoint (`ROLLBACK TO SAVEPOINT name`); the transaction stays open. */
     public function rollbackToSavepoint(string $name): bool
     {
-        if (!$this->inTransaction) {
+        if (!$this->inTransaction()) {
             throw new NusaException('nusadb: no active transaction for a savepoint', '25000');
         }
         $this->runSimple('ROLLBACK TO SAVEPOINT ' . self::quoteIdentifier($name));
@@ -480,7 +651,7 @@ final class Connection
     /** Releases (forgets) a savepoint (`RELEASE SAVEPOINT name`), keeping its work. */
     public function releaseSavepoint(string $name): bool
     {
-        if (!$this->inTransaction) {
+        if (!$this->inTransaction()) {
             throw new NusaException('nusadb: no active transaction for a savepoint', '25000');
         }
         $this->runSimple('RELEASE SAVEPOINT ' . self::quoteIdentifier($name));
@@ -557,42 +728,37 @@ final class Connection
         if (!empty($this->notifications)) {
             return array_shift($this->notifications);
         }
-        stream_set_timeout($this->sock, intdiv($timeoutMillis, 1000), ($timeoutMillis % 1000) * 1000);
-        $header = fread($this->sock, Protocol::HEADER_LEN);
-        $meta = stream_get_meta_data($this->sock);
-        // Restore blocking-ish reads for subsequent queries.
-        stream_set_timeout($this->sock, (int) ini_get('default_socket_timeout'));
-        if (($header === '' || $header === false) && !empty($meta['timed_out'])) {
-            return null;
+        $until = microtime(true) + $timeoutMillis / 1000;
+        while (true) {
+            $message = $this->io(static function (Transport $t) use ($until): ?array {
+                $first = $t->poll($until - microtime(true));
+                return $first === null ? null : self::readFrame($t, $first . $t->read(Protocol::HEADER_LEN - 1));
+            });
+            if ($message === null) {
+                return null;
+            }
+            [$type, $r] = $message;
+            if ($type === Protocol::B_NOTIFICATION) {
+                return self::decodeNotification($r);
+            }
+            if ($type === Protocol::B_ERROR) {
+                $this->drop(); // sent unasked only as the server closes the connection
+                throw self::serverError($r);
+            }
         }
-        if ($header === '' || $header === false) {
-            throw new NusaException('nusadb: server closed the connection', '08006');
-        }
-        while (strlen($header) < Protocol::HEADER_LEN) {
-            $header .= $this->readExact(Protocol::HEADER_LEN - strlen($header));
-        }
-        $type = ord($header[0]);
-        $total = unpack('N', substr($header, 1, 4))[1];
-        $payload = $total > Protocol::HEADER_LEN ? $this->readExact($total - Protocol::HEADER_LEN) : '';
-        $r = new Reader($payload);
-        if ($type === Protocol::B_NOTIFICATION) {
-            return self::decodeNotification($r);
-        }
-        if ($type === Protocol::B_ERROR) {
-            throw self::serverError($r);
-        }
-        throw new NusaException('nusadb: unexpected message while polling for notifications', '08006');
     }
 
     public function close(): void
     {
-        if (!$this->closed) {
-            $this->closed = true;
-            @$this->send(Protocol::terminate());
-            @fclose($this->sock);
+        if ($this->transport !== null) {
+            try {
+                $this->send(Protocol::terminate());
+            } catch (NusaException $e) {
+                // It is being closed anyway.
+            }
+            $this->drop();
         }
     }
-
     private static function serverError(Reader $r): NusaException
     {
         $code = $r->str();
