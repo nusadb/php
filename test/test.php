@@ -207,6 +207,10 @@ function check(string $name, callable $fn): void
     } catch (Throwable $t) {
         $failed++;
         echo "FAIL - {$name}\n      {$t->getMessage()}\n";
+        if (getenv('GITHUB_ACTIONS') === 'true') {
+            $message = strtr("{$name}: {$t->getMessage()}", ['%' => '%25', "\r" => '%0D', "\n" => '%0A']);
+            echo "::error::{$message}\n"; // shown on the run's page, without opening the log
+        }
     }
 }
 
@@ -694,10 +698,14 @@ try {
         $before = ini_set('default_socket_timeout', '1');
         try {
             $conn = new Connection($dsn, 'u');
-            $sql = 'SELECT count(*) FROM generate_series(1, 30000000) g';
-            $start = microtime(true);
-            expect($conn->query($sql)->fetchColumn() === 30000000, 'result of the slow query');
-            expect(microtime(true) - $start > 1.0, 'the query was slow enough to tell');
+            // How long a query takes depends on the machine: double it until it outlasts the limit.
+            $rows = 5000000;
+            do {
+                $rows *= 2;
+                $start = microtime(true);
+                $got = $conn->query("SELECT count(*) FROM generate_series(1, {$rows}) g")->fetchColumn();
+                expect($got === $rows, 'result of the slow query');
+            } while (microtime(true) - $start < 1.5);
             expect($conn->query('SELECT 2')->fetchColumn() === 2, 'the next query gets its own result');
             $conn->close();
         } finally {
