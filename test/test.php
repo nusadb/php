@@ -246,7 +246,7 @@ try {
         $stmt = $conn->query('SELECT id, name FROM php_simple');
         $rows = $stmt->fetchAll(Statement::FETCH_ASSOC);
         expect($rows === [['id' => 5, 'name' => 'alice']], 'one assoc row'); // INT -> int
-        // Protocol 1.1 typed metadata (R42-B.03): per-column type names.
+        // Protocol 1.1 typed metadata: per-column type names.
         $stmt = $conn->query('SELECT id, name FROM php_simple');
         expect($stmt->columnTypes() === ['INT', 'TEXT'], 'column types');
         expect($stmt->getColumnMeta(0) === ['name' => 'id', 'native_type' => 'INT'], 'column meta');

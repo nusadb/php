@@ -174,7 +174,7 @@ final class Statement
     }
 
     /**
-     * PDO-style column metadata (protocol 1.1, R42-B.03): the column name and its NusaDB type name
+     * PDO-style column metadata (protocol 1.1): the column name and its NusaDB type name
      * under `native_type` (null if the server did not report it). Returns null for an out-of-range
      * column.
      *
